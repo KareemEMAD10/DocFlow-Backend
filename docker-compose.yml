@@ -1,0 +1,322 @@
+version: '3.8'
+
+services:
+  # ==================== PostgreSQL الرئيسي ====================
+  postgres:
+    image: postgres:16-alpine
+    container_name: intelligent-hospital-postgres
+    restart: unless-stopped
+    ports:
+      - "5432:5432"
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: 12345
+      POSTGRES_DB: intelligent_hospital
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./init-db.sql:/docker-entrypoint-initdb.d/init.sql
+    networks:
+      - hospital-network
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  # ==================== TimescaleDB (للبيانات الزمنية) ====================
+  timescaledb:
+    image: timescale/timescaledb:latest-pg16
+    container_name: intelligent-hospital-timescaledb
+    restart: unless-stopped
+    ports:
+      - "5433:5432"  # منفذ مختلف عن PostgreSQL الرئيسي
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: 12345
+      POSTGRES_DB: intelligent_hospital_ts
+    volumes:
+      - timescaledb_data:/var/lib/postgresql/data
+    networks:
+      - hospital-network
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  # ==================== Redis للتخزين المؤقت ====================
+  redis:
+    image: redis:7-alpine
+    container_name: intelligent-hospital-redis
+    restart: unless-stopped
+    ports:
+      - "6379:6379"
+    command: redis-server --appendonly yes --requirepass ""  # بدون باسورد للتطوير
+    volumes:
+      - redis_data:/data
+    networks:
+      - hospital-network
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  # ==================== Garnet (بديل Redis المتطور - اختياري) ====================
+  garnet:
+    image: ghcr.io/microsoft/garnet:latest
+    container_name: intelligent-hospital-garnet
+    restart: unless-stopped
+    ports:
+      - "6380:6379"  # منفذ مختلف
+    networks:
+      - hospital-network
+    profiles:
+      - alternative
+
+  # ==================== Kafka مع ZooKeeper (الوضع التقليدي) ====================
+  zookeeper:
+    image: confluentinc/cp-zookeeper:7.5.0
+    container_name: intelligent-hospital-zookeeper
+    restart: unless-stopped
+    ports:
+      - "2181:2181"
+    environment:
+      ZOOKEEPER_CLIENT_PORT: 2181
+      ZOOKEEPER_TICK_TIME: 2000
+    volumes:
+      - zookeeper_data:/var/lib/zookeeper/data
+      - zookeeper_log:/var/lib/zookeeper/log
+    networks:
+      - hospital-network
+
+  kafka:
+    image: confluentinc/cp-kafka:7.5.0
+    container_name: intelligent-hospital-kafka
+    restart: unless-stopped
+    ports:
+      - "9092:9092"
+    depends_on:
+      - zookeeper
+    environment:
+      KAFKA_BROKER_ID: 1
+      KAFKA_ZOOKEEPER_CONNECT: zookeeper:2181
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://localhost:9092
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "true"
+    volumes:
+      - kafka_data:/var/lib/kafka/data
+    networks:
+      - hospital-network
+
+  # ==================== StrikeMQ (بديل Kafka الخفيف - اختياري) ====================
+  strikemq:
+    image: awneesh/strikemq:latest
+    container_name: intelligent-hospital-strikemq
+    restart: unless-stopped
+    ports:
+      - "9094:9092"  # Kafka compatible port
+      - "8080:8080"  # Management UI
+    networks:
+      - hospital-network
+    profiles:
+      - alternative
+
+  # ==================== Elasticsearch للبحث ====================
+  elasticsearch:
+    image: elasticsearch:8.11.0
+    container_name: intelligent-hospital-elasticsearch
+    restart: unless-stopped
+    ports:
+      - "9200:9200"
+      - "9300:9300"
+    environment:
+      - discovery.type=single-node
+      - xpack.security.enabled=false
+      - "ES_JAVA_OPTS=-Xms512m -Xmx512m"
+    volumes:
+      - elasticsearch_data:/usr/share/elasticsearch/data
+    networks:
+      - hospital-network
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:9200"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+
+  # ==================== ZincSearch (بديل Elasticsearch الخفيف - اختياري) ====================
+  zincsearch:
+    image: public.ecr.aws/zinclabs/zincsearch:latest
+    container_name: intelligent-hospital-zincsearch
+    restart: unless-stopped
+    ports:
+      - "4080:4080"
+    environment:
+      - ZINC_FIRST_ADMIN_USER=admin
+      - ZINC_FIRST_ADMIN_PASSWORD=admin
+      - ZINC_DATA_PATH=/data
+    volumes:
+      - zincsearch_data:/data
+    networks:
+      - hospital-network
+    profiles:
+      - alternative
+
+  # ==================== MinIO للتخزين الموزع ====================
+  minio:
+    image: minio/minio:latest
+    container_name: intelligent-hospital-minio
+    restart: unless-stopped
+    ports:
+      - "9000:9000"   # API port
+      - "9001:9001"   # Console port
+    environment:
+      MINIO_ROOT_USER: minioadmin
+      MINIO_ROOT_PASSWORD: minioadmin
+      MINIO_DEFAULT_BUCKETS: radiology-images,lab-reports,patient-documents,backups
+    command: server /data --console-address ":9001"
+    volumes:
+      - minio_data:/data
+    networks:
+      - hospital-network
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:9000/minio/health/live"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+
+  # ==================== Garage (بديل MinIO - اختياري) ====================
+  garage:
+    image: dxflrs/garage:latest
+    container_name: intelligent-hospital-garage
+    restart: unless-stopped
+    ports:
+      - "3900:3900"   # S3 API
+    environment:
+      - GARAGE_ADMIN_TOKEN=admin
+      - GARAGE_RPC_SECRET=secret
+    volumes:
+      - garage_data:/data
+    networks:
+      - hospital-network
+    profiles:
+      - alternative
+
+  # ==================== QuestDB (للبيانات الزمنية - بديل TimescaleDB) ====================
+  questdb:
+    image: questdb/questdb:latest
+    container_name: intelligent-hospital-questdb
+    restart: unless-stopped
+    ports:
+      - "9002:9000"   # Web Console
+      - "8812:8812"   # PostgreSQL wire protocol
+    volumes:
+      - questdb_data:/var/lib/questdb
+    networks:
+      - hospital-network
+    profiles:
+      - alternative
+
+  # ==================== Kibana (لواجهة Elasticsearch - اختياري) ====================
+  kibana:
+    image: kibana:8.11.0
+    container_name: intelligent-hospital-kibana
+    restart: unless-stopped
+    ports:
+      - "5601:5601"
+    environment:
+      - ELASTICSEARCH_HOSTS=http://elasticsearch:9200
+    depends_on:
+      - elasticsearch
+    networks:
+      - hospital-network
+    profiles:
+      - kibana
+
+  # ==================== Kafka UI (لواجهة Kafka) ====================
+  kafka-ui:
+    image: provectuslabs/kafka-ui:latest
+    container_name: intelligent-hospital-kafka-ui
+    restart: unless-stopped
+    ports:
+      - "8081:8080"
+    environment:
+      - KAFKA_CLUSTERS_0_NAME=local
+      - KAFKA_CLUSTERS_0_BOOTSTRAPSERVERS=kafka:9092
+      - KAFKA_CLUSTERS_0_ZOOKEEPER=zookeeper:2181
+    depends_on:
+      - kafka
+    networks:
+      - hospital-network
+    profiles:
+      - tools
+
+  # ==================== Redis Commander (واجهة Redis) ====================
+  redis-commander:
+    image: rediscommander/redis-commander:latest
+    container_name: intelligent-hospital-redis-commander
+    restart: unless-stopped
+    ports:
+      - "8082:8081"
+    environment:
+      - REDIS_HOSTS=local:redis:6379
+    depends_on:
+      - redis
+    networks:
+      - hospital-network
+    profiles:
+      - tools
+
+  # ==================== pgAdmin (واجهة PostgreSQL) ====================
+  pgadmin:
+    image: dpage/pgadmin4:latest
+    container_name: intelligent-hospital-pgadmin
+    restart: unless-stopped
+    ports:
+      - "5050:80"
+    environment:
+      - PGADMIN_DEFAULT_EMAIL=admin@hospital.com
+      - PGADMIN_DEFAULT_PASSWORD=admin
+    volumes:
+      - pgadmin_data:/var/lib/pgadmin
+    depends_on:
+      - postgres
+    networks:
+      - hospital-network
+    profiles:
+      - tools
+
+# ==================== شبكة Docker ====================
+networks:
+  hospital-network:
+    driver: bridge
+    name: intelligent-hospital-network
+
+# ==================== وحدات التخزين ====================
+volumes:
+  postgres_data:
+    name: hospital-postgres-data
+  timescaledb_data:
+    name: hospital-timescaledb-data
+  redis_data:
+    name: hospital-redis-data
+  zookeeper_data:
+    name: hospital-zookeeper-data
+  zookeeper_log:
+    name: hospital-zookeeper-log
+  kafka_data:
+    name: hospital-kafka-data
+  elasticsearch_data:
+    name: hospital-elasticsearch-data
+  zincsearch_data:
+    name: hospital-zincsearch-data
+  minio_data:
+    name: hospital-minio-data
+  garage_data:
+    name: hospital-garage-data
+  questdb_data:
+    name: hospital-questdb-data
+  pgadmin_data:
+    name: hospital-pgadmin-data
